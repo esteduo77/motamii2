@@ -1,0 +1,373 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import vm from "node:vm";
+import { generateGameProject } from "../src/engine/gameRuntime.js";
+
+const level = {
+  format: "motamii-level",
+  version: 1,
+  worldSize: { width: 1200, height: 800 },
+  scenes: {
+    start: { id: "start", name: "Départ", background: "#ddeeff" },
+    cave: { id: "cave", name: "Grotte", background: "#222222" },
+  },
+  activeSceneId: "start",
+  sprites: {
+    hero: {
+      name: "hero", sceneId: "start", x: 120, y: 180, direction: 30,
+      appearance: "🐱", radius: 22, costumes: ["🐱", "🐯"], costumeIndex: 0,
+    },
+  },
+  platforms: {
+    ground: { name: "sol", sceneId: "start", x: 0, y: 400, width: 900, height: 24 },
+  },
+  controlledSpriteName: "hero",
+  camera: { follow: "hero" },
+  parallaxPreset: "forest",
+};
+
+test("generates standalone game files with scenes, sprites, platforms and camera", () => {
+  const result = generateGameProject({ name: "Mon jeu", level });
+  assert.deepEqual(Object.keys(result.files).sort(), ["index.html", "main.js", "styles.css"]);
+  assert.match(result.files["index.html"], /scene-navigation/);
+  assert.match(result.files["index.html"], /Espace pour sauter/);
+  assert.match(result.files["index.html"], /game-touch-controls/);
+  assert.match(result.files["index.html"], /data-game-key="arrowleft"/);
+  assert.match(result.files["index.html"], /data-game-key="arrowright"/);
+  assert.match(result.files["index.html"], /data-game-key=" "/);
+  assert.match(result.files["styles.css"], /game-touch-controls/);
+  assert.match(result.files["main.js"], /querySelectorAll\("\[data-game-key\]"\)/);
+  assert.match(result.files["main.js"], /pointerdown/);
+  assert.match(result.files["main.js"], /pointercancel/);
+  assert.match(result.files["main.js"], /switchScene/);
+  assert.match(result.files["main.js"], /game-platform/);
+  assert.match(result.files["main.js"], /game-sprite/);
+  assert.match(result.files["main.js"], /updateCamera/);
+});
+
+test("generated runtime is valid JavaScript and includes keyboard movement, jumping and gravity", () => {
+  const { files } = generateGameProject({ level });
+  assert.doesNotThrow(() => new vm.Script(files["main.js"]));
+  assert.match(files["main.js"], /arrowleft/);
+  assert.match(files["main.js"], /arrowright/);
+  assert.match(files["main.js"], /jumpSpeed/);
+  assert.match(files["main.js"], /physics\.gravity/);
+  assert.match(files["main.js"], /crossedTop/);
+  assert.match(files["main.js"], /requestAnimationFrame/);
+  assert.match(files["main.js"], /physics\.grounded/);
+});
+
+test("adds default physics to a selected character without physics settings", () => {
+  const withoutPhysics = structuredClone(level);
+  withoutPhysics.sprites.hero.physics = undefined;
+  const { files } = generateGameProject({ level: withoutPhysics });
+  assert.match(files["main.js"], /gravity: 1200/);
+  assert.match(files["main.js"], /let controlledPhysics/);
+});
+
+test("escapes script-closing content embedded in sprite appearance", () => {
+  const unsafe = structuredClone(level);
+  unsafe.sprites.hero.appearance = "</script><script>alert(1)</script>";
+  const output = generateGameProject({ level: unsafe }).files["main.js"];
+  assert.equal(output.includes("</script>"), false);
+  assert.equal(output.includes("\\u003c"), true);
+  assert.doesNotThrow(() => new vm.Script(output));
+});
+
+test("rejects malformed or unsupported level data", () => {
+  assert.throws(() => generateGameProject({ level: { format: "wrong", version: 1 } }), /pas un niveau/);
+});
+
+test("exported runtime resolves physical sprite overlaps and advances costumes", () => {
+  const withSecondSprite = structuredClone(level);
+  withSecondSprite.sprites.enemy = {
+    name: "enemy", sceneId: "start", x: 180, y: 180, direction: 0,
+    appearance: "👾", radius: 24, costumes: ["👾", "🤖"], costumeIndex: 0,
+    physics: { vx: -30, vy: 0, gravity: 0, bounce: 0.2, grounded: false },
+  };
+  const output = generateGameProject({ level: withSecondSprite }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /minDistance/);
+  assert.match(output, /overlap/);
+  assert.match(output, /firstPhysics/);
+  assert.match(output, /secondPhysics/);
+  assert.match(output, /costumeIndex = \(\(sprite\.costumeIndex/);
+});
+
+
+test("exports nested logic blocks and event scripts into the standalone runtime", () => {
+  const blocks = [
+    { type: "variable", value: "score", initial: "0" },
+    { type: "repeat", value: "3", body: [
+      { type: "change-variable", value: "score", amount: "2" },
+    ] },
+    { type: "condition", value: "score >= 6", then: [
+      { type: "text", value: "Gagné" },
+    ], else: [] },
+    { type: "event-key-down", key: "f", body: [
+      { type: "change-variable", value: "score", amount: "1" },
+    ] },
+    { type: "event-click", body: [
+      { type: "text", value: "clic" },
+    ] },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /const PROGRAM =/);
+  assert.match(output, /const EVENTS =/);
+  assert.match(output, /event-key-down/);
+  assert.match(output, /event-click/);
+  assert.match(output, /maxLoopIterations|Limite de répétitions atteinte/);
+  assert.match(output, /getVariables/);
+});
+
+test("does not execute event trigger blocks as part of the startup script", () => {
+  const blocks = [
+    { type: "event-key-up", key: "x", body: [{ type: "variable", value: "triggered", initial: "true" }] },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotMatch(output.slice(output.indexOf("const PROGRAM"), output.indexOf("const EVENTS")), /event-key-up/);
+  assert.match(output, /handler.type !== type/);
+});
+
+
+test("exports sprite movement, rotation, costume changes and timed animations", () => {
+  const blocks = [
+    { type: "move-sprite", name: "hero", distance: 45 },
+    { type: "set-sprite-position", name: "hero", x: 250, y: 310 },
+    { type: "turn-sprite", name: "hero", degrees: 90 },
+    { type: "set-sprite-direction", name: "hero", degrees: 180 },
+    { type: "set-sprite-costume", name: "hero", index: 1 },
+    { type: "next-sprite-costume", name: "hero" },
+    { type: "animate-sprite", name: "hero", duration: 120, loops: 2 },
+    { type: "tween-sprite", name: "hero", x: 300, y: 220, width: 90, degrees: 270, duration: 400, easing: "ease-out", timelineStartMs: 250 },
+    { type: "event-click", body: [
+      { type: "move-sprite", name: "hero", distance: 10 },
+      { type: "next-sprite-costume", name: "hero" },
+    ] },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /case "move-sprite"/);
+  assert.match(output, /case "set-sprite-position"/);
+  assert.match(output, /case "turn-sprite"/);
+  assert.match(output, /case "set-sprite-costume"/);
+  assert.match(output, /case "animate-sprite"/);
+  assert.match(output, /case "tween-sprite"/);
+  assert.match(output, /const ease = \(t\)/);
+  assert.match(output, /costumeControlled\.add/);
+  assert.match(output, /scheduleTimelineTask/);
+  assert.match(output, /timelineElapsed/);
+  assert.match(output, /timelineStartMs/);
+  assert.match(output, /runEvent\("event-click", key\)/);
+});
+
+test("exports sprite contact, grounded checks, bounds and physics control blocks", () => {
+  const blocks = [
+    { type: "enable-sprite-physics", name: "hero", vx: 10, vy: 0, gravity: 900, bounce: 0.4 },
+    { type: "set-sprite-horizontal-speed", name: "hero", speed: 160 },
+    { type: "jump-sprite", name: "hero", force: 420 },
+    { type: "keep-sprite-in-bounds", name: "hero", minX: 0, maxX: 600, minY: 0, maxY: 400 },
+    { type: "if-sprite-grounded", name: "hero", then: [{ type: "text", value: "sol" }], else: [] },
+    { type: "if-sprite-touching", name: "hero", other: "enemy", then: [{ type: "text", value: "contact" }], else: [] },
+    { type: "platform-create", name: "pont", x: 100, y: 350, width: 220, height: 18 },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  for (const type of ["if-sprite-touching", "if-sprite-grounded", "keep-sprite-in-bounds",
+    "enable-sprite-physics", "jump-sprite", "set-sprite-horizontal-speed", "platform-create"]) {
+    assert.match(output, new RegExp('case "' + type + '"'));
+  }
+  assert.match(output, /Math\.hypot\(second\.sprite\.x - first\.sprite\.x/);
+  assert.match(output, /entry\.sprite\.physics\.grounded/);
+  assert.match(output, /platforms\.set\(name/);
+});
+
+
+test("exports runtime scene creation, switching and background changes", () => {
+  const blocks = [
+    { type: "scene-create", name: "Bonus", background: "#123456" },
+    { type: "scene-switch", name: "Bonus" },
+    { type: "scene-set-background", background: "#abcdef" },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /case "scene-create"/);
+  assert.match(output, /case "scene-switch"/);
+  assert.match(output, /handler\.sceneId !== String\(key \|\| ""\)/);
+  assert.match(output, /handler\.spriteName !== String\(key \|\| ""\)/);
+  assert.match(output, /runEvent\("event-scene-enter", sceneId\)/);
+  assert.match(output, /runSceneSpriteEvents\(sceneId\)/);
+  assert.match(output, /runSceneSpriteEvents\(activeSceneId\)/);
+  assert.match(output, /switchScene\(activeSceneId\);\s*void \(async \(\) => \{\s*await runEvent\("event-scene-enter", activeSceneId\)/);
+  assert.match(output, /case "scene-set-background"/);
+  assert.match(output, /runtime-scene-/);
+  assert.match(output, /const createScene = \(\) =>/);
+  assert.match(output, /scheduleTimelineTask\(block\.timelineStartMs, createScene\)/);
+  assert.match(output, /const switchToScene = \(\) =>/);
+  assert.match(output, /scheduleTimelineTask\(block\.timelineStartMs, switchToScene\)/);
+  assert.match(output, /LEVEL\.scenes\[activeSceneId\]\.background = background/);
+  assert.match(output, /switchScene\(scene\.id\)/);
+});
+
+
+test("exports dynamic sprite creation, deletion and cloning blocks", () => {
+  const blocks = [
+    { type: "sprite-create", name: "bonus", x: 240, y: 180, appearance: "💎", radius: 16, costumes: ["💎", "⭐"], costumeDurations: [75, 210] },
+    { type: "sprite-clone", name: "hero", cloneName: "hero-copy", offsetX: 30, offsetY: 15 },
+    { type: "sprite-delete", name: "bonus" },
+    { type: "event-click", body: [{ type: "sprite-clone", name: "hero", cloneName: "hero-copy" }] },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  for (const type of ["sprite-create", "sprite-delete", "sprite-clone"]) {
+    assert.match(output, new RegExp('case "' + type + '"'));
+  }
+  assert.match(output, /createSpriteNode\(name, sprite\)/);
+  assert.match(output, /costumeDurations: Array\.isArray\(block\.costumeDurations\)/);
+  assert.match(output, /createSpriteNode\(cloneName, clone\)/);
+  assert.match(output, /LEVEL\.sprites\[name\] = sprite/);
+  assert.match(output, /delete LEVEL\.sprites\[name\]/);
+  assert.match(output, /JSON\.parse\(JSON\.stringify\(source\.sprite\)\)/);
+  assert.match(output, /node\.addEventListener\("pointerdown"/);
+});
+
+
+test("exports synchronized timeline scheduling for sprite and audio clips", () => {
+  const blocks = [
+    { type: "sprite-create", name: "hero", x: 100, y: 100, appearance: "🐱", costumes: ["🐱", "🐯"], costumeDurations: [120, 180], costumeTimelineStarts: [0, 120] },
+    { type: "tween-sprite", name: "hero", x: 260, duration: 500, easing: "ease-in-out", timelineStartMs: 300 },
+    { type: "audio-play", name: "click", src: "assets/click.mp3", volume: 0.7, timelineStartMs: 450, timelineDurationMs: 900 },
+    { type: "music-play", src: "assets/music.mp3", volume: 0.4, timelineStartMs: 0 },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /let timelineOffsetMs = 0/);
+  assert.match(output, /function timelineElapsed\(\)/);
+  assert.match(output, /function scheduleTimelineTask/);
+  assert.match(output, /costumeTimelineStarts/);
+  assert.match(output, /timelineDurationMs/);
+  assert.match(output, /seekMs: elapsed/);
+  assert.match(output, /await waitForTimelineTasks\(\)/);
+  assert.match(output, /game-playback-toggle/);
+  assert.match(output, /game-timeline-seek/);
+  assert.match(output, /getPlaybackState/);
+  assert.match(output, /pause: pauseTimeline/);
+  assert.match(output, /resume: resumeTimeline/);
+  assert.match(output, /if \(delta > 0 && !timelinePaused\)/);
+  assert.match(output, /seek: seekTimeline/);
+  assert.match(output, /function seekTimeline/);
+  assert.match(output, /function recordRuntimeCheckpoint/);
+  assert.match(output, /function restoreRuntimeCheckpoint/);
+  assert.match(output, /checkpoint\.atMs > selected\.atMs/);
+  assert.match(output, /restoreRuntimeCheckpoint\(checkpoint\)/);
+  assert.match(output, /runtimeCheckpoints\.length > 500/);
+  assert.match(output, /getCheckpoints/);
+  assert.match(output, /let executionSequence = 0/);
+  assert.match(output, /const replaySafeBlockTypes = new Set/);
+  assert.match(output, /function recordRuntimeCheckpoint\(blockType = null\)/);
+  assert.match(output, /replaySafe: blockType === null \|\| replaySafeBlockTypes\.has\(blockType\)/);
+  assert.match(output, /recordRuntimeCheckpoint\(block\.type\)/);
+  assert.match(output, /getReplayJournal: \(\) => runtimeCheckpoints\s+\.map\(\(checkpoint, index\)/);
+  assert.match(output, /replayReason: checkpoint\.replaySafe/);
+  assert.match(output, /getReplaySafetySummary/);
+  assert.match(output, /canReplayAll: unsafeCount === 0/);
+  assert.match(output, /latestUnsafe: latestUnsafe \?/);
+  assert.match(output, /blockType, replaySafe/);
+  assert.match(output, /restoreCheckpoint/);
+  assert.match(output, /game-checkpoint-previous/);
+  assert.match(output, /game-checkpoint-next/);
+  assert.match(output, /function jumpToCheckpoint\(index\)/);
+  assert.match(output, /previousCheckpoint: \(\) =>/);
+  assert.match(output, /nextCheckpoint: \(\) =>/);
+  assert.match(output, /let activeCheckpointIndex = -1/);
+  assert.match(output, /function getCurrentCheckpointIndex\(\)/);
+  assert.match(output, /if \(timelinePaused && activeCheckpointIndex >= 0\) return activeCheckpointIndex/);
+  assert.match(output, /activeCheckpointIndex = runtimeCheckpoints.length - 1/);
+  assert.match(output, /activeCheckpointIndex = runtimeCheckpoints.indexOf\(selected\)/);
+  assert.match(output, /activeCheckpointIndex = index/);
+  assert.match(output, /jumpToCheckpoint\(currentIndex - 1\)/);
+  assert.match(output, /jumpToCheckpoint\(currentIndex \+ 1\)/);
+  assert.match(output, /restoreCheckpoint: \(index\) => jumpToCheckpoint\(Number\(index\)\)/);
+  assert.match(output, /let timelineGeneration = 0/);
+  assert.match(output, /function cancelTimelineTasks/);
+  assert.match(output, /cancelTimelineTasks\(\);\s*timelineOffsetMs = target/);
+  assert.match(output, /generation === timelineGeneration/);
+  assert.match(output, /timelineSleep\(Math\.min\(16, remaining \/ steps\), generation\)/);
+  assert.match(output, /async function runScript\(script\) \{\s*const generation = timelineGeneration/);
+  assert.match(output, /stoppedHere \|\| generation !== timelineGeneration/);
+});
+
+test("exports sound effects and background music controls", () => {
+  const blocks = [
+    { type: "audio-play", name: "clic", src: "assets/clic.mp3", volume: 0.8 },
+    { type: "audio-stop", name: "clic" },
+    { type: "audio-volume", channel: "music", volume: 0.4 },
+    { type: "music-play", src: "assets/theme.ogg", volume: 0.5 },
+    { type: "music-stop" },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  for (const type of ["audio-play", "audio-stop", "audio-volume", "music-play", "music-stop"]) {
+    assert.match(output, new RegExp('case "' + type + '"'));
+  }
+  assert.match(output, /new Audio\(action\.src\)/);
+  assert.match(output, /audioPlayers\.set\(key, player\)/);
+  assert.match(output, /player\.pause\(\)/);
+  assert.match(output, /player\.volume/);
+  assert.match(output, /loop: channel === "music" \|\| block\.loop/);
+});
+
+
+test("exports image appearance, resizing and visibility blocks", () => {
+  const blocks = [
+    { type: "set-sprite-image", name: "hero", src: "assets/hero.webp" },
+    { type: "set-sprite-size", name: "hero", width: 128, height: 96 },
+    { type: "hide-sprite", name: "hero" },
+    { type: "show-sprite", name: "hero" },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  for (const type of ["set-sprite-image", "set-sprite-size", "hide-sprite", "show-sprite"]) {
+    assert.match(output, new RegExp('case "' + type + '"'));
+  }
+  assert.match(output, /entry\.sprite\.appearance = src/);
+  assert.match(output, /entry\.sprite\.width = width/);
+  assert.match(output, /entry\.sprite\.visible = block\.type === "show-sprite"/);
+  assert.match(output, /node\.hidden = sprite\.visible === false/);
+  assert.match(output, /appearance\.startsWith\("data:image\/"\)/);
+});
+
+
+test("exports video playback and controls with valid generated JavaScript", () => {
+  const blocks = [
+    { type: "video-play", name: "intro", src: "media/intro.mp4", volume: 0.8, loop: true, controls: true },
+    { type: "video-pause", name: "intro" },
+    { type: "video-resume", name: "intro" },
+    { type: "video-volume", name: "intro", volume: 0.4 },
+    { type: "video-stop", name: "intro" },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  for (const type of ["video-play", "video-pause", "video-resume", "video-stop", "video-volume"]) {
+    assert.match(output, new RegExp('case "' + type + '"'));
+  }
+  assert.match(output, /document\.createElement\("video"\)/);
+  assert.match(output, /videoPlayers\.set\(action\.name, player\)/);
+  assert.match(output, /player\.playsInline = true/);
+  assert.match(output, /player\.controls = action\.controls !== false/);
+  assert.match(output, /player\.remove\(\)/);
+});
+
+
+test("exports sprite activation handlers and dispatches them for visible scene sprites", () => {
+  const blocks = [
+    { type: "event-sprite-enter", spriteName: "hero", body: [{ type: "move-sprite", name: "hero", distance: 12 }] },
+  ];
+  const output = generateGameProject({ level, blocks }).files["main.js"];
+  assert.doesNotThrow(() => new vm.Script(output));
+  assert.match(output, /"type":"event-sprite-enter","key":"","sceneId":"","spriteName":"hero"/);
+  assert.match(output, /handler\.spriteName !== String\(key \|\| ""\)/);
+  assert.match(output, /await runEvent\("event-sprite-enter", spriteName\)/);
+  assert.match(output, /entry\.sprite\.visible !== false/);
+});

@@ -1,0 +1,1244 @@
+import { parseLevelProject } from "./levelSerializer.js";
+import { convertEditorBlocks, getEditorEventHandlers } from "./editorRuntime.js";
+
+const safeJson = (value) => JSON.stringify(value)
+  .replace(/</g, "\\u003c")
+  .replace(/\\u2028/g, "\\u2028")
+  .replace(/\\u2029/g, "\\u2029");
+
+export function generateGameProject({ name = "Jeu Motamii", level, blocks = [] } = {}) {
+  const project = parseLevelProject(level);
+  const compiled = convertEditorBlocks(blocks);
+  const eventHandlers = getEditorEventHandlers(blocks).map(({ type, key, sceneId, spriteName, blocks: body }) => ({ type, key, sceneId, spriteName, blocks: body }));
+  const escape = (value) => String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]);
+
+  const html = `<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escape(name)}</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="game-shell">
+    <nav id="scene-navigation" class="scene-navigation" aria-label="Scènes du jeu"></nav>
+    <div id="game-viewport" class="game-viewport" tabindex="0" aria-label="Zone de jeu. Utilisez les flèches ou A et D pour bouger, Espace pour sauter.">
+      <div id="game-world" class="game-world"></div>
+      <div class="game-playback-controls" aria-label="Commandes de lecture">
+        <button type="button" id="game-playback-toggle" aria-pressed="false">Pause</button>
+        <button type="button" id="game-checkpoint-previous" aria-label="Point de sauvegarde précédent" disabled>Précédent</button>
+        <button type="button" id="game-checkpoint-next" aria-label="Point de sauvegarde suivant" disabled>Suivant</button>
+        <label for="game-timeline-seek">Position</label>
+        <input id="game-timeline-seek" type="range" min="0" max="60000" step="50" value="0">
+        <output id="game-timeline-position">0,0 s</output>
+      </div>
+      <div class="game-touch-controls" aria-label="Commandes tactiles">
+        <div class="game-touch-directions">
+          <button type="button" data-game-key="arrowleft" aria-label="Aller à gauche">←</button>
+          <button type="button" data-game-key="arrowright" aria-label="Aller à droite">→</button>
+        </div>
+        <button type="button" class="game-touch-jump" data-game-key=" " aria-label="Sauter">SAUT</button>
+      </div>
+    </div>
+    <p class="game-help">Déplacement : ← → ou A / D · Saut : Espace (clavier ou commandes tactiles)</p>
+  </main>
+  <script src="./main.js"></script>
+</body>
+</html>`;
+
+  const css = `:root{font-family:system-ui,Arial,sans-serif;background:#111827}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}
+.game-shell{width:min(100%,1100px)}
+.scene-navigation{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.scene-navigation button{border:0;border-radius:8px;padding:9px 14px;background:#374151;color:white;font:inherit;cursor:pointer}
+.scene-navigation button[aria-current="page"]{background:#7658ee}
+.game-viewport{width:100%;height:min(70vh,620px);min-height:320px;overflow:hidden;position:relative;border-radius:14px;background:white;outline:none}
+.game-viewport:focus-visible{box-shadow:0 0 0 3px #a78bfa}
+.game-world{position:absolute;left:0;top:0;transform-origin:top left;will-change:transform}
+.game-sprite{position:absolute;display:grid;place-items:center;overflow:hidden;white-space:nowrap;user-select:none;transform:translate(-50%,-50%);font-size:40px}
+.game-sprite img{width:100%;height:100%;object-fit:contain;pointer-events:none}
+.game-platform{position:absolute;border-radius:5px;background:#72563c;border:1px solid #4b3828}
+.game-help{color:#cbd5e1;font-size:13px}
+.game-playback-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;padding:10px 12px;border-radius:10px;background:#1f2937;color:#e5e7eb;font-size:13px}
+.game-playback-controls button{border:0;border-radius:7px;padding:7px 12px;background:#7658ee;color:white;font:inherit;cursor:pointer}
+.game-playback-controls input{flex:1;min-width:120px;accent-color:#9b87f5}
+.game-playback-controls output{min-width:48px;text-align:right;font-variant-numeric:tabular-nums}
+.game-touch-controls{position:absolute;z-index:10;left:12px;right:12px;bottom:12px;display:flex;align-items:flex-end;justify-content:space-between;pointer-events:none;touch-action:none}
+.game-touch-directions{display:flex;gap:9px}
+.game-touch-controls button{width:54px;height:54px;border:1px solid #ffffff66;border-radius:15px;background:#222638dc;color:#fff;font-size:25px;font-weight:700;box-shadow:0 3px 12px #0005;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}
+.game-touch-controls button:active{background:#7658ee;border-color:#b7a5ff}
+.game-touch-controls .game-touch-jump{width:70px;font-size:12px;letter-spacing:.5px}
+@media (hover:hover) and (pointer:fine){.game-touch-controls{opacity:.55}}
+`;
+
+  const js = `// Moteur autonome Motamii : scènes, sprites, plateformes, physique et contrôles.
+const LEVEL = ${safeJson(project)};
+const PROGRAM = ${safeJson(compiled.blocks)};
+const EVENTS = ${safeJson(eventHandlers)};
+(() => {
+  const viewport = document.getElementById("game-viewport");
+  const world = document.getElementById("game-world");
+  const navigation = document.getElementById("scene-navigation");
+  let activeSceneId = LEVEL.activeSceneId;
+  const sprites = new Map();
+  const platforms = new Map();
+  const audioPlayers = new Map();
+  const videoPlayers = new Map();
+  const keys = new Set();
+  const variables = Object.create(null);
+  const lists = Object.create(null);
+  const costumeControlled = new Set();
+  let instructionCount = 0;
+  let stopped = false;
+  let timelineOffsetMs = 0;
+  let timelineAnchor = performance.now();
+  let timelinePaused = false;
+  let timelineGeneration = 0;
+  const timelineTimers = new Map();
+  const timelineTasks = [];
+  const playbackToggle = document.getElementById("game-playback-toggle");
+  const timelineSeek = document.getElementById("game-timeline-seek");
+  const timelinePosition = document.getElementById("game-timeline-position");
+  const previousCheckpointButton = document.getElementById("game-checkpoint-previous");
+  const nextCheckpointButton = document.getElementById("game-checkpoint-next");
+  const mediaPlayingBeforePause = new Set();
+
+  function timelineElapsed() {
+    return Math.max(0, timelineOffsetMs + (timelinePaused ? 0 : performance.now() - timelineAnchor));
+  }
+
+  function updatePlaybackControls() {
+    if (playbackToggle) {
+      playbackToggle.textContent = timelinePaused ? "Reprendre" : "Pause";
+      playbackToggle.setAttribute("aria-pressed", String(timelinePaused));
+    }
+    if (timelineSeek) timelineSeek.value = String(Math.min(Number(timelineSeek.max) || 60000, timelineElapsed()));
+    if (timelinePosition) timelinePosition.textContent = (timelineElapsed() / 1000).toFixed(1).replace(".", ",") + " s";
+    const currentIndex = getCurrentCheckpointIndex();
+    if (previousCheckpointButton) previousCheckpointButton.disabled = !timelinePaused || currentIndex <= 0;
+    if (nextCheckpointButton) nextCheckpointButton.disabled = !timelinePaused || currentIndex < 0 || currentIndex >= runtimeCheckpoints.length - 1;
+  }
+
+  function pauseTimeline() {
+    if (stopped || timelinePaused) return;
+    timelineOffsetMs = timelineElapsed();
+    timelinePaused = true;
+    for (const [key, player] of audioPlayers) {
+      if (!player.paused && !player.ended) mediaPlayingBeforePause.add("audio:" + key);
+      player.pause();
+    }
+    for (const [key, player] of videoPlayers) {
+      if (!player.paused && !player.ended) mediaPlayingBeforePause.add("video:" + key);
+      player.pause();
+    }
+    updatePlaybackControls();
+  }
+
+  function resumeTimeline() {
+    if (stopped || !timelinePaused) return;
+    timelineAnchor = performance.now();
+    timelinePaused = false;
+    for (const [key, player] of audioPlayers) {
+      if (mediaPlayingBeforePause.has("audio:" + key)) {
+        const playback = player.play();
+        if (playback && typeof playback.catch === "function") playback.catch(() => {});
+      }
+    }
+    for (const [key, player] of videoPlayers) {
+      if (mediaPlayingBeforePause.has("video:" + key)) {
+        const playback = player.play();
+        if (playback && typeof playback.catch === "function") playback.catch(() => {});
+      }
+    }
+    mediaPlayingBeforePause.clear();
+    updatePlaybackControls();
+  }
+
+  function cancelTimelineTasks() {
+    timelineGeneration += 1;
+    for (const [timer, resolve] of timelineTimers) {
+      window.clearTimeout(timer);
+      resolve();
+    }
+    timelineTimers.clear();
+    mediaPlayingBeforePause.clear();
+    for (const player of audioPlayers.values()) { player.pause(); try { player.currentTime = 0; } catch {} }
+    audioPlayers.clear();
+    for (const player of videoPlayers.values()) { player.pause(); player.remove(); }
+    videoPlayers.clear();
+    return timelineGeneration;
+  }
+
+  function seekTimeline(milliseconds) {
+    if (!timelinePaused || stopped) return false;
+    const target = Number(milliseconds);
+    if (!Number.isFinite(target) || target < 0 || target > 60000) return false;
+    cancelTimelineTasks();
+    timelineOffsetMs = target;
+    timelineAnchor = performance.now();
+    restoreRuntimeCheckpoint(target);
+    updatePlaybackControls();
+    return true;
+  }
+
+  function timelineSleep(ms, generation = timelineGeneration) {
+    return new Promise((resolve) => {
+      if (stopped || generation !== timelineGeneration || ms <= 0) { resolve(); return; }
+      const target = timelineElapsed() + ms;
+      let timer;
+      const check = () => {
+        if (timer !== undefined) timelineTimers.delete(timer);
+        if (stopped || generation !== timelineGeneration || timelineElapsed() >= target) {
+          if (timer !== undefined) { window.clearTimeout(timer); timelineTimers.delete(timer); }
+          resolve();
+          return;
+        }
+        timer = window.setTimeout(check, 16);
+        timelineTimers.set(timer, resolve);
+      };
+      check();
+    });
+  }
+
+  function scheduleTimelineTask(startAtMs, action) {
+    const generation = timelineGeneration;
+    const task = (async () => {
+      const delay = Math.max(0, Number(startAtMs) - timelineElapsed());
+      if (delay > 0) await timelineSleep(delay, generation);
+      if (!stopped && generation === timelineGeneration) await action();
+    })();
+    timelineTasks.push(task);
+    return task;
+  }
+
+  async function waitForTimelineTasks() {
+    while (timelineTasks.length) await Promise.all(timelineTasks.splice(0));
+  }
+
+  function valueOf(input) {
+    if (input && typeof input === "object" && input.kind === "variable") return variables[input.name];
+    if (input && typeof input === "object" && input.kind === "list") return lists[input.name];
+    return input;
+  }
+
+  function applyAudioAction(action) {
+    const key = action.channel === "music" ? "music" : "sound:" + action.name;
+    if (action.type === "stop") {
+      const targets = action.channel === "sound" && !action.name
+        ? Array.from(audioPlayers.keys()).filter((item) => item.startsWith("sound:"))
+        : [key];
+      for (const target of targets) {
+        const player = audioPlayers.get(target);
+        if (player) { player.pause(); player.currentTime = 0; audioPlayers.delete(target); }
+      }
+      return;
+    }
+    if (action.type === "volume") {
+      const player = audioPlayers.get(key);
+      if (player) player.volume = Math.max(0, Math.min(1, Number(action.volume)));
+      return;
+    }
+    if (action.type === "play") {
+      const previous = audioPlayers.get(key);
+      if (previous) { previous.pause(); previous.currentTime = 0; }
+      const player = new Audio(action.src);
+      player.preload = "auto";
+      player.loop = Boolean(action.loop);
+      player.volume = Math.max(0, Math.min(1, Number(action.volume)));
+      if (Number(action.seekMs) > 0) {
+        const seekSeconds = Number(action.seekMs) / 1000;
+        const applySeek = () => { try { player.currentTime = seekSeconds; } catch {} };
+        player.addEventListener("loadedmetadata", applySeek, { once: true });
+        applySeek();
+      }
+      audioPlayers.set(key, player);
+      const playback = player.play();
+      if (playback && typeof playback.catch === "function") playback.catch((error) => console.warn("Lecture audio impossible :", error));
+    }
+  }
+
+  function applyVideoAction(action) {
+    const current = videoPlayers.get(action.name);
+    if (action.type === "pause") { if (current) current.pause(); return; }
+    if (action.type === "resume") {
+      if (current) {
+        const playback = current.play();
+        if (playback && typeof playback.catch === "function") playback.catch((error) => console.warn("Lecture vidéo impossible :", error));
+      }
+      return;
+    }
+    if (action.type === "stop") {
+      if (current) { current.pause(); try { current.currentTime = 0; } catch {} }
+      return;
+    }
+    if (action.type === "volume") { if (current) current.volume = Math.max(0, Math.min(1, Number(action.volume))); return; }
+    if (action.type === "play") {
+      if (current) { current.pause(); current.remove(); }
+      const player = document.createElement("video");
+      player.src = action.src;
+      player.controls = action.controls !== false;
+      player.playsInline = true;
+      player.preload = "metadata";
+      player.loop = Boolean(action.loop);
+      player.volume = Math.max(0, Math.min(1, Number(action.volume)));
+      if (Number(action.seekMs) > 0) {
+        const seekSeconds = Number(action.seekMs) / 1000;
+        const applySeek = () => { try { player.currentTime = seekSeconds; } catch {} };
+        player.addEventListener("loadedmetadata", applySeek, { once: true });
+        applySeek();
+      }
+      player.className = "motamii-video-player";
+      player.dataset.videoName = action.name;
+      player.style.position = "absolute";
+      player.style.right = "12px";
+      player.style.bottom = "12px";
+      player.style.width = "min(360px, calc(100% - 24px))";
+      player.style.maxHeight = "42%";
+      player.style.zIndex = "20";
+      player.style.background = "#000";
+      player.style.borderRadius = "8px";
+      player.style.objectFit = "contain";
+      viewport.appendChild(player);
+      videoPlayers.set(action.name, player);
+      const playback = player.play();
+      if (playback && typeof playback.catch === "function") playback.catch((error) => console.warn("Lecture vidéo impossible :", error));
+    }
+  }
+
+  function testCondition(condition) {
+    if (!condition || typeof condition !== "object" || !condition.operator) return Boolean(valueOf(condition));
+    const left = valueOf(condition.left), right = valueOf(condition.right);
+    switch (condition.operator) {
+      case "==": return left === right;
+      case "!=": return left !== right;
+      case ">": return Number(left) > Number(right);
+      case ">=": return Number(left) >= Number(right);
+      case "<": return Number(left) < Number(right);
+      case "<=": return Number(left) <= Number(right);
+      case "contains": return Array.isArray(left) || typeof left === "string" ? left.includes(right) : false;
+      default: return false;
+    }
+  }
+
+  async function runScript(script) {
+    const generation = timelineGeneration;
+    let steps = 0;
+    let stoppedHere = false;
+    async function execute(stack, isRoot = false) {
+      for (const block of stack || []) {
+        if (isRoot && block && block.sceneId && block.sceneId !== activeSceneId) continue;
+        steps += 1;
+        instructionCount += 1;
+        if (steps > 10000 || instructionCount > 100000) throw new Error("Limite d’instructions atteinte.");
+        if (stoppedHere || generation !== timelineGeneration) return;
+        switch (block.type) {
+          case "set-variable": variables[block.name] = valueOf(block.value); break;
+          case "change-variable": variables[block.name] = (Number(variables[block.name]) || 0) + (Number(valueOf(block.value)) || 0); break;
+          case "list-create": lists[block.name] = []; break;
+          case "list-add": if (!Array.isArray(lists[block.name])) lists[block.name] = []; lists[block.name].push(valueOf(block.value)); break;
+          case "list-remove": if (Array.isArray(lists[block.name])) lists[block.name].splice(block.index, 1); break;
+          case "video-play":
+            applyVideoAction({ type: "play", name: block.name || "video", src: block.src, volume: block.volume, loop: block.loop, controls: block.controls });
+            break;
+          case "video-pause":
+          case "video-resume":
+          case "video-stop":
+            applyVideoAction({ type: block.type.slice(6), name: block.name || "video" });
+            break;
+          case "video-volume":
+            applyVideoAction({ type: "volume", name: block.name || "video", volume: block.volume });
+            break;
+          case "audio-play":
+          case "music-play": {
+            const channel = block.type === "music-play" ? "music" : "sound";
+            const name = block.type === "music-play" ? "music" : block.name;
+            const play = () => {
+              const elapsed = block.timelineStartMs === undefined ? 0 : Math.max(0, timelineElapsed() - Number(block.timelineStartMs));
+              const duration = Number(block.timelineDurationMs);
+              if (block.timelineStartMs !== undefined && Number.isFinite(duration) && duration > 0 && elapsed >= duration) return;
+              applyAudioAction({ type: "play", channel, name, src: block.src, volume: block.volume, loop: channel === "music" || block.loop, seekMs: elapsed });
+              if (Number.isFinite(duration) && duration > 0) scheduleTimelineTask(Number(block.timelineStartMs || 0) + duration, () => applyAudioAction({ type: "stop", channel, name }));
+            };
+            if (block.timelineStartMs !== undefined) scheduleTimelineTask(block.timelineStartMs, play);
+            else applyAudioAction({ type: "play", channel, name, src: block.src, volume: block.volume, loop: channel === "music" || block.loop });
+            break;
+          }
+          case "audio-stop":
+            applyAudioAction({ type: "stop", channel: "sound", name: block.name });
+            break;
+          case "audio-volume":
+            applyAudioAction({ type: "volume", channel: block.channel, name: block.name, volume: block.volume });
+            break;
+          case "music-stop":
+            applyAudioAction({ type: "stop", channel: "music", name: "music" });
+            break;
+          case "text-concat": variables[block.name] = String(valueOf(block.first) ?? "") + String(valueOf(block.second) ?? ""); break;
+          case "text-length": variables[block.name] = Array.from(String(valueOf(block.source) ?? "")).length; break;
+          case "text-replace": variables[block.name] = String(valueOf(block.source) ?? "").split(String(block.search ?? "")).join(String(block.replacement ?? "")); break;
+          case "text-split": variables[block.name] = String(valueOf(block.source) ?? "").split(String(block.separator ?? ",")); break;
+          case "sprite-create": {
+            const name = String(block.name || "").trim();
+            const x = Number(valueOf(block.x)), y = Number(valueOf(block.y));
+            const radius = Number(block.radius ?? 20);
+            if (!name || name.length > 80 || sprites.has(name)) throw new Error("Nom d’objet vide, trop long ou déjà utilisé : " + name);
+            if (![x, y, radius].every(Number.isFinite) || radius < 1 || radius > 500) throw new Error("Position ou rayon du nouvel objet invalide.");
+            const sprite = {
+              name, x: Math.max(-100000, Math.min(100000, x)),
+              y: Math.max(-100000, Math.min(100000, y)),
+              direction: 0, appearance: String(block.appearance || "⭐"),
+              costumes: Array.isArray(block.costumes) ? block.costumes.map(String) : [],
+              costumeDurations: Array.isArray(block.costumeDurations) ? block.costumeDurations.map(Number) : [],
+              costumeTimelineStarts: Array.isArray(block.costumeTimelineStarts) ? block.costumeTimelineStarts.map(Number) : [],
+              costumeIndex: 0, radius, sceneId: activeSceneId,
+            };
+            LEVEL.sprites[name] = sprite;
+            createSpriteNode(name, sprite);
+            break;
+          }
+          case "sprite-delete": {
+            const name = String(block.name || "").trim();
+            const entry = sprites.get(name);
+            if (!entry) throw new Error("Objet introuvable : " + name);
+            entry.node.remove();
+            sprites.delete(name);
+            delete LEVEL.sprites[name];
+            costumeControlled.delete(name);
+            if (name === controlledName) {
+              controlledName = null;
+              controlledPhysics = null;
+              keys.clear();
+            }
+            updateCamera();
+            break;
+          }
+          case "sprite-clone": {
+            const sourceName = String(block.name || "").trim();
+            const source = sprites.get(sourceName);
+            if (!source) throw new Error("Objet à cloner introuvable : " + sourceName);
+            const baseName = String(block.cloneName || (sourceName + "-copie")).trim();
+            if (!baseName || baseName.length > 80) throw new Error("Nom du clone invalide.");
+            let cloneName = baseName;
+            let suffix = 2;
+            while (sprites.has(cloneName)) {
+              cloneName = baseName + "-" + suffix;
+              suffix += 1;
+              if (suffix > 1000) throw new Error("Impossible de trouver un nom libre pour le clone.");
+            }
+            const offsetX = Number(valueOf(block.offsetX ?? 24));
+            const offsetY = Number(valueOf(block.offsetY ?? 24));
+            if (![offsetX, offsetY].every(Number.isFinite)) throw new Error("Décalage du clone invalide.");
+            const clone = JSON.parse(JSON.stringify(source.sprite));
+            clone.name = cloneName;
+            clone.x = Math.max(-100000, Math.min(100000, clone.x + offsetX));
+            clone.y = Math.max(-100000, Math.min(100000, clone.y + offsetY));
+            clone.sceneId = source.sprite.sceneId || activeSceneId;
+            LEVEL.sprites[cloneName] = clone;
+            createSpriteNode(cloneName, clone);
+            if (costumeControlled.has(sourceName)) costumeControlled.add(cloneName);
+            break;
+          }
+          case "set-sprite-image": {
+            const name = String(block.name || "sprite").trim();
+            const entry = sprites.get(name);
+            const src = String(block.src || "").trim();
+            const remote = src.startsWith("http://") || src.startsWith("https://");
+            const dataImage = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/gif;base64,", "data:image/webp;base64,"].some((prefix) => src.startsWith(prefix));
+            const imagePath = src.split("?")[0].split("#")[0].toLowerCase();
+            const relative = !src.includes("..") && !src.startsWith("/") && !src.includes(":") && [".png", ".jpg", ".jpeg", ".gif", ".webp"].some((extension) => imagePath.endsWith(extension));
+            if (!entry) throw new Error("Objet introuvable : " + name);
+            if (!src || (!remote && !dataImage && !relative)) throw new Error("Source d’image invalide.");
+            entry.sprite.appearance = src;
+            entry.sprite.costumes = [];
+            entry.sprite.costumeIndex = 0;
+            renderSprite(entry);
+            break;
+          }
+          case "set-sprite-size": {
+            const name = String(block.name || "sprite").trim();
+            const entry = sprites.get(name);
+            const width = Number(block.width), height = Number(block.height);
+            if (!entry) throw new Error("Objet introuvable : " + name);
+            if (![width, height].every(Number.isFinite) || width < 1 || height < 1 || width > 2000 || height > 2000) throw new Error("Dimensions d’image invalides (1 à 2000 pixels).");
+            entry.sprite.width = width;
+            entry.sprite.height = height;
+            renderSprite(entry);
+            break;
+          }
+          case "show-sprite":
+          case "hide-sprite": {
+            const name = String(block.name || "sprite").trim();
+            const entry = sprites.get(name);
+            if (!entry) throw new Error("Objet introuvable : " + name);
+            entry.sprite.visible = block.type === "show-sprite";
+            renderSprite(entry);
+            break;
+          }
+          case "move-sprite": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const distance = Number(valueOf(block.distance));
+            if (!Number.isFinite(distance)) throw new Error("La distance doit être numérique.");
+            const radians = (Number(entry.sprite.direction) || 0) * Math.PI / 180;
+            entry.sprite.x = Math.max(-100000, Math.min(100000, entry.sprite.x + Math.cos(radians) * distance));
+            entry.sprite.y = Math.max(-100000, Math.min(100000, entry.sprite.y + Math.sin(radians) * distance));
+            renderSprite(entry);
+            break;
+          }
+          case "set-sprite-position": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const x = Number(valueOf(block.x)), y = Number(valueOf(block.y));
+            if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Les coordonnées doivent être numériques.");
+            entry.sprite.x = Math.max(-100000, Math.min(100000, x));
+            entry.sprite.y = Math.max(-100000, Math.min(100000, y));
+            renderSprite(entry);
+            break;
+          }
+          case "turn-sprite":
+          case "set-sprite-direction": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const degrees = Number(valueOf(block.degrees));
+            if (!Number.isFinite(degrees)) throw new Error("L’angle doit être numérique.");
+            entry.sprite.direction = block.type === "turn-sprite"
+              ? ((entry.sprite.direction + degrees) % 360 + 360) % 360
+              : ((degrees % 360) + 360) % 360;
+            renderSprite(entry);
+            break;
+          }
+          case "set-sprite-costume":
+          case "next-sprite-costume": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const costumes = entry.sprite.costumes;
+            if (!Array.isArray(costumes) || !costumes.length) throw new Error("Aucun costume associé à cet objet.");
+            const index = block.type === "next-sprite-costume"
+              ? ((entry.sprite.costumeIndex || 0) + 1) % costumes.length
+              : Number(block.index);
+            if (!Number.isInteger(index) || index < 0 || index >= costumes.length) throw new Error("Index de costume invalide.");
+            entry.sprite.costumeIndex = index;
+            entry.sprite.appearance = costumes[index];
+            costumeControlled.add(entry.sprite.name);
+            renderSprite(entry);
+            break;
+          }
+          case "tween-sprite": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const duration = Number(block.duration), fields = ["x", "y", "width", "height", "degrees"];
+            const targets = fields.filter((field) => block[field] !== undefined);
+            if (!Number.isFinite(duration) || duration < 40 || duration > 10000 || !targets.length || !["linear", "ease-in", "ease-out", "ease-in-out"].includes(block.easing || "linear")) throw new Error("Paramètres d’image clé invalides.");
+            const starts = Object.fromEntries(targets.map((field) => [field, field === "degrees" ? Number(entry.sprite.direction) || 0 : Number(entry.sprite[field] ?? (field === "width" || field === "height" ? entry.sprite.radius * 2 : 0))]));
+            const ends = Object.fromEntries(targets.map((field) => [field, Number(block[field])]));
+            if (targets.some((field) => !Number.isFinite(ends[field]) || (["width", "height"].includes(field) && (ends[field] < 1 || ends[field] > 2000)))) throw new Error("Valeurs cibles d’image clé invalides.");
+            const generation = timelineGeneration;
+            const animate = async () => {
+              if (generation !== timelineGeneration) return;
+              const elapsed = block.timelineStartMs === undefined ? 0 : Math.max(0, timelineElapsed() - Number(block.timelineStartMs));
+              if (elapsed >= duration) {
+                for (const field of targets) { if (field === "degrees") entry.sprite.direction = ((ends[field] % 360) + 360) % 360; else entry.sprite[field] = ends[field]; }
+                renderSprite(entry); return;
+              }
+              const remaining = duration - elapsed;
+              const steps = Math.max(1, Math.ceil(remaining / 16));
+              const ease = (t) => block.easing === "ease-in" ? t * t : block.easing === "ease-out" ? 1 - (1 - t) * (1 - t) : block.easing === "ease-in-out" ? t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2 : t;
+              const initialProgress = elapsed / duration;
+              for (let step = 1; step <= steps && !stopped && generation === timelineGeneration; step += 1) {
+                const progress = ease(initialProgress + (1 - initialProgress) * step / steps);
+                for (const field of targets) {
+                  const value = starts[field] + (ends[field] - starts[field]) * progress;
+                  if (field === "degrees") entry.sprite.direction = ((value % 360) + 360) % 360; else entry.sprite[field] = value;
+                }
+                renderSprite(entry);
+                await timelineSleep(Math.min(16, remaining / steps), generation);
+                if (generation !== timelineGeneration) return;
+              }
+            };
+            if (block.timelineStartMs !== undefined) scheduleTimelineTask(block.timelineStartMs, animate);
+            else await animate();
+            break;
+          }
+          case "animate-sprite": {
+            const entry = sprites.get(String(block.name || "sprite"));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || "sprite"));
+            const costumes = entry.sprite.costumes;
+            const duration = Number(block.duration), loops = Number(block.loops);
+            if (!Array.isArray(costumes) || costumes.length < 2) throw new Error("Ajoute au moins deux costumes à cet objet pour l’animer.");
+            if (!Number.isFinite(duration) || duration < 40 || duration > 5000 || !Number.isInteger(loops) || loops < 1 || loops > 100) throw new Error("Paramètres d’animation invalides.");
+            costumeControlled.add(entry.sprite.name);
+            const generation = timelineGeneration;
+            const playCostumes = async () => {
+              if (generation !== timelineGeneration) return;
+              const frameStarts = entry.sprite.costumeTimelineStarts;
+              if (Array.isArray(frameStarts) && frameStarts.length === costumes.length) {
+                const cycleDuration = costumes.reduce((sum, _costume, frame) => sum + Number(entry.sprite.costumeDurations?.[frame] ?? duration), 0);
+                for (let cycle = 0; cycle < loops && generation === timelineGeneration; cycle += 1) {
+                  for (let index = 0; index < costumes.length && generation === timelineGeneration; index += 1) {
+                    const frameDuration = Number(entry.sprite.costumeDurations?.[index] ?? duration);
+                    if (!Number.isFinite(frameDuration) || frameDuration < 40 || frameDuration > 5000) throw new Error("Durée de costume invalide.");
+                    scheduleTimelineTask(Number(frameStarts[index]) + cycle * cycleDuration, async () => {
+                      entry.sprite.costumeIndex = index; entry.sprite.appearance = costumes[index]; renderSprite(entry);
+                    });
+                  }
+                }
+                return;
+              }
+              for (let cycle = 0; cycle < loops && generation === timelineGeneration; cycle += 1) {
+                for (let index = 0; index < costumes.length && !stopped && generation === timelineGeneration; index += 1) {
+                  if (steps > 10000) throw new Error("Limite d’instructions atteinte.");
+                  entry.sprite.costumeIndex = index; entry.sprite.appearance = costumes[index]; renderSprite(entry);
+                  const frameDuration = Number(entry.sprite.costumeDurations?.[index] ?? duration);
+                  if (!Number.isFinite(frameDuration) || frameDuration < 40 || frameDuration > 5000) throw new Error("Durée de costume invalide.");
+                  await timelineSleep(frameDuration, generation);
+                }
+              }
+            };
+            if (block.timelineStartMs !== undefined || (Array.isArray(entry.sprite.costumeTimelineStarts) && entry.sprite.costumeTimelineStarts.length === costumes.length)) scheduleTimelineTask(block.timelineStartMs ?? 0, playCostumes);
+            else await playCostumes();
+            break;
+          }
+          case "if-sprite-touching": {
+            const first = sprites.get(String(block.name || ""));
+            const second = sprites.get(String(block.other || ""));
+            const touching = Boolean(first && second &&
+              (first.sprite.sceneId || "scene-1") === (second.sprite.sceneId || "scene-1") &&
+              Math.hypot(second.sprite.x - first.sprite.x, second.sprite.y - first.sprite.y) <=
+                (Number(first.sprite.radius) || 20) + (Number(second.sprite.radius) || 20));
+            await execute(touching ? block.then : block.else || []);
+            break;
+          }
+          case "if-sprite-grounded": {
+            const entry = sprites.get(String(block.name || ""));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || ""));
+            await execute(entry.sprite.physics && entry.sprite.physics.grounded ? block.then : block.else || []);
+            break;
+          }
+          case "keep-sprite-in-bounds": {
+            const entry = sprites.get(String(block.name || ""));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || ""));
+            const radius = Number(entry.sprite.radius) || 20;
+            const minX = Number(block.minX), maxX = Number(block.maxX);
+            const minY = Number(block.minY), maxY = Number(block.maxY);
+            if (![minX, maxX, minY, maxY].every(Number.isFinite) || minX > maxX || minY > maxY) throw new Error("Limites du terrain invalides.");
+            entry.sprite.x = Math.max(minX + radius, Math.min(maxX - radius, entry.sprite.x));
+            entry.sprite.y = Math.max(minY + radius, Math.min(maxY - radius, entry.sprite.y));
+            renderSprite(entry);
+            break;
+          }
+          case "enable-sprite-physics": {
+            const entry = sprites.get(String(block.name || ""));
+            if (!entry) throw new Error("Objet introuvable : " + String(block.name || ""));
+            const values = [Number(block.vx), Number(block.vy), Number(block.gravity), Number(block.bounce)];
+            if (!values.every(Number.isFinite) || values[2] < 0 || values[3] < 0 || values[3] > 1) throw new Error("Paramètres physiques invalides.");
+            entry.sprite.physics = { vx: values[0], vy: values[1], gravity: values[2], bounce: values[3], grounded: false };
+            break;
+          }
+          case "jump-sprite": {
+            const entry = sprites.get(String(block.name || ""));
+            if (!entry || !entry.sprite.physics) throw new Error("Objet physique introuvable : " + String(block.name || ""));
+            const force = Number(block.force);
+            if (!Number.isFinite(force) || force <= 0 || force > 3000) throw new Error("Force de saut invalide.");
+            if (entry.sprite.physics.grounded) {
+              entry.sprite.physics.vy = -force;
+              entry.sprite.physics.grounded = false;
+            }
+            break;
+          }
+          case "set-sprite-horizontal-speed": {
+            const entry = sprites.get(String(block.name || ""));
+            const speed = Number(block.speed);
+            if (!entry || !entry.sprite.physics) throw new Error("Objet physique introuvable : " + String(block.name || ""));
+            if (!Number.isFinite(speed) || Math.abs(speed) > 10000) throw new Error("Vitesse horizontale invalide.");
+            entry.sprite.physics.vx = speed;
+            break;
+          }
+          case "scene-create": {
+            const name = String(block.name || "").trim();
+            if (!name) throw new Error("Nom de scène manquant.");
+            const createScene = () => {
+              const id = "runtime-scene-" + name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+              if (LEVEL.scenes[id] || Object.values(LEVEL.scenes).some((scene) => scene.name === name)) throw new Error("Cette scène existe déjà : " + name);
+              LEVEL.scenes[id] = { id, name, background: String(block.background || "#ffffff") };
+              renderNavigation();
+            };
+            if (block.timelineStartMs !== undefined) scheduleTimelineTask(block.timelineStartMs, createScene);
+            else createScene();
+            break;
+          }
+          case "scene-switch": {
+            const name = String(block.name || "").trim();
+            const switchToScene = () => {
+              const scene = Object.values(LEVEL.scenes).find((item) => item.id === name || item.name === name);
+              if (!scene) throw new Error("Scène introuvable : " + name);
+              switchScene(scene.id);
+            };
+            if (block.timelineStartMs !== undefined) scheduleTimelineTask(block.timelineStartMs, switchToScene);
+            else switchToScene();
+            break;
+          }
+          case "scene-set-background": {
+            const background = String(block.background || "").trim();
+            if (!background || background.length > 100) throw new Error("Arrière-plan invalide.");
+            LEVEL.scenes[activeSceneId].background = background;
+            viewport.style.background = background;
+            renderNavigation();
+            break;
+          }
+          case "platform-create": {
+            const name = String(block.name || "").trim();
+            const values = [Number(block.x), Number(block.y), Number(block.width), Number(block.height)];
+            if (!name || !values.every(Number.isFinite) || values[2] <= 0 || values[3] <= 0 || values[2] > 10000 || values[3] > 10000) throw new Error("Paramètres de plateforme invalides.");
+            const node = document.createElement("div");
+            node.className = "game-platform";
+            node.style.left = values[0] + "px";
+            node.style.top = values[1] + "px";
+            node.style.width = values[2] + "px";
+            node.style.height = values[3] + "px";
+            world.append(node);
+            platforms.set(name, { node, platform: { name, sceneId: activeSceneId, x: values[0], y: values[1], width: values[2], height: values[3] } });
+            break;
+          }
+          case "log": console.log(String(valueOf(block.value) ?? "")); break;
+          case "if": await execute(testCondition(block.condition) ? block.then : block.else || []); break;
+          case "repeat": {
+            const count = Math.max(0, Math.floor(Number(valueOf(block.count)) || 0));
+            if (count > 1000) throw new Error("Limite de répétitions atteinte.");
+            for (let i = 0; i < count && !stoppedHere; i += 1) await execute(block.body || []);
+            break;
+          }
+          case "wait": {
+            const ms = Math.max(0, Number(valueOf(block.milliseconds)) || 0);
+            if (ms > 30000) throw new Error("Durée d’attente trop longue.");
+            await new Promise((resolve) => window.setTimeout(resolve, ms));
+            break;
+          }
+          case "stop": stoppedHere = true; break;
+          default: break;
+        }
+        recordRuntimeCheckpoint(block.type);
+      }
+    }
+    await execute(script, true);
+    await waitForTimelineTasks();
+    return { stopped: stoppedHere };
+  }
+
+  async function runEvent(type, key) {
+    for (const handler of EVENTS) {
+      if (handler.type !== type) continue;
+      if ((type === "event-key-down" || type === "event-key-up") &&
+          handler.key && handler.key.toLowerCase() !== String(key || "").toLowerCase()) continue;
+      if (type === "event-scene-enter" && handler.sceneId !== String(key || "")) continue;
+      if (type === "event-sprite-enter" && handler.spriteName !== String(key || "")) continue;
+      try { await runScript(handler.blocks); }
+      catch (error) { console.error("Erreur dans un bloc Motamii :", error); }
+    }
+  }
+
+  let controlledName = LEVEL.controlledSpriteName;
+  const controlledEntry = controlledName ? LEVEL.sprites[controlledName] : null;
+  if (controlledEntry && !controlledEntry.physics) {
+    controlledEntry.physics = { vx: 0, vy: 0, gravity: 1200, bounce: 0, grounded: false };
+  }
+  let controlledPhysics = controlledEntry && controlledEntry.physics;
+  const moveSpeed = 220;
+  const jumpSpeed = 520;
+  let previousFrame = 0;
+  let animationFrame = 0;
+  let costumeClock = 0;
+  const costumeInterval = 180;
+
+  world.style.width = LEVEL.worldSize.width + "px";
+  world.style.height = LEVEL.worldSize.height + "px";
+
+  function addAppearance(node, value) {
+    node.replaceChildren();
+    const appearance = String(value || "⭐");
+    const imagePath = appearance.split(/[?#]/)[0].toLowerCase();
+    const isImage = appearance.startsWith("data:image/") || appearance.startsWith("http://") ||
+      appearance.startsWith("https://") || [".png", ".jpg", ".jpeg", ".gif", ".webp"].some((extension) => imagePath.endsWith(extension));
+    if (isImage) {
+      const image = document.createElement("img");
+      image.alt = "";
+      image.src = appearance;
+      node.append(image);
+    } else {
+      node.textContent = appearance;
+    }
+  }
+
+  function createSpriteNode(key, sprite) {
+    const node = document.createElement("div");
+    node.className = "game-sprite";
+    node.style.width = Math.max(1, Number(sprite.width) || (Number(sprite.radius) || 20) * 2) + "px";
+    node.style.height = Math.max(1, Number(sprite.height) || (Number(sprite.radius) || 20) * 2) + "px";
+    node.setAttribute("aria-label", sprite.name || key);
+    world.append(node);
+    const entry = { node, sprite };
+    sprites.set(key, entry);
+    renderSprite(entry);
+    node.hidden = sprite.visible === false || (sprite.sceneId || "scene-1") !== activeSceneId;
+    node.addEventListener("click", () => runEvent("event-click", key));
+    node.addEventListener("dblclick", () => runEvent("event-double-click", key));
+    node.addEventListener("pointerdown", () => runEvent("event-pointer-down", key));
+    node.addEventListener("pointerup", () => runEvent("event-pointer-up", key));
+    return entry;
+  }
+
+  for (const [key, sprite] of Object.entries(LEVEL.sprites)) createSpriteNode(key, sprite);
+
+  for (const [key, platform] of Object.entries(LEVEL.platforms)) {
+    const node = document.createElement("div");
+    node.className = "game-platform";
+    node.style.left = platform.x + "px";
+    node.style.top = platform.y + "px";
+    node.style.width = platform.width + "px";
+    node.style.height = platform.height + "px";
+    node.setAttribute("aria-label", platform.name || key);
+    world.append(node);
+    platforms.set(key, { node, platform });
+  }
+
+  function renderSprite(entry) {
+    const { node, sprite } = entry;
+    node.style.left = sprite.x + "px";
+    node.style.top = sprite.y + "px";
+    node.style.rotate = (sprite.direction || 0) + "deg";
+    const costume = Array.isArray(sprite.costumes) && sprite.costumes.length
+      ? sprite.costumes[sprite.costumeIndex || 0]
+      : sprite.appearance;
+    node.style.width = Math.max(1, Number(sprite.width) || (Number(sprite.radius) || 20) * 2) + "px";
+    node.style.height = Math.max(1, Number(sprite.height) || (Number(sprite.radius) || 20) * 2) + "px";
+    node.hidden = sprite.visible === false || (sprite.sceneId || "scene-1") !== activeSceneId;
+    addAppearance(node, costume || sprite.appearance);
+  }
+
+  function renderNavigation() {
+    navigation.replaceChildren();
+    for (const scene of Object.values(LEVEL.scenes)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = scene.name;
+      if (scene.id === activeSceneId) button.setAttribute("aria-current", "page");
+      button.addEventListener("click", () => switchScene(scene.id));
+      navigation.append(button);
+    }
+  }
+
+  function updateCamera() {
+    const width = viewport.clientWidth;
+    const height = viewport.clientHeight;
+    const chosen = controlledName && sprites.get(controlledName);
+    const target = chosen && chosen.sprite.sceneId === activeSceneId
+      ? chosen.sprite
+      : Array.from(sprites.values()).map((entry) => entry.sprite).find((sprite) =>
+        (sprite.sceneId || "scene-1") === activeSceneId && sprite.physics);
+    let x = target ? target.x - width / 2 : 0;
+    let y = target ? target.y - height / 2 : 0;
+    x = Math.max(0, Math.min(LEVEL.worldSize.width - width, x));
+    y = Math.max(0, Math.min(LEVEL.worldSize.height - height, y));
+    world.style.transform = "translate(" + (-x) + "px," + (-y) + "px)";
+  }
+
+  async function runSceneSpriteEvents(sceneId) {
+    for (const [spriteName, entry] of sprites.entries()) {
+      if (activeSceneId !== sceneId) break;
+      if (entry.sprite.visible !== false && String(entry.sprite.sceneId || "scene-1") === String(sceneId)) {
+        await runEvent("event-sprite-enter", spriteName);
+      }
+    }
+  }
+
+  function switchScene(sceneId) {
+    if (!LEVEL.scenes[sceneId]) return;
+    const sceneChanged = activeSceneId !== sceneId;
+    activeSceneId = sceneId;
+    keys.clear();
+    viewport.style.background = LEVEL.scenes[sceneId].background || "#fff";
+    for (const entry of sprites.values()) {
+      entry.node.hidden = entry.sprite.visible === false || (entry.sprite.sceneId || "scene-1") !== sceneId;
+    }
+    for (const entry of platforms.values()) {
+      entry.node.hidden = (entry.platform.sceneId || "scene-1") !== sceneId;
+    }
+    renderNavigation();
+    updateCamera();
+    if (sceneChanged) {
+      void (async () => {
+        await runEvent("event-scene-enter", sceneId);
+        if (activeSceneId === sceneId) await runSceneSpriteEvents(sceneId);
+      })();
+    }
+  }
+
+  const runtimeCheckpoints = [];
+  let activeCheckpointIndex = -1;
+  let executionSequence = 0;
+  const replaySafeBlockTypes = new Set([
+    "set-variable", "change-variable", "list-create", "list-add", "list-remove",
+    "text-concat", "text-length", "text-replace", "text-split",
+    "sprite-create", "sprite-delete", "sprite-clone", "set-sprite-image",
+    "set-sprite-size", "show-sprite", "hide-sprite", "move-sprite",
+    "set-sprite-position", "turn-sprite", "set-sprite-direction",
+    "set-sprite-costume", "next-sprite-costume", "keep-sprite-in-bounds",
+    "enable-sprite-physics", "jump-sprite", "set-sprite-horizontal-speed",
+    "scene-create", "scene-switch", "scene-set-background", "platform-create",
+    "if", "if-sprite-touching", "if-sprite-grounded", "repeat", "stop",
+  ]);
+
+  function getCurrentCheckpointIndex() {
+    if (timelinePaused && activeCheckpointIndex >= 0) return activeCheckpointIndex;
+    return runtimeCheckpoints.reduce((found, checkpoint, index) =>
+      checkpoint.atMs <= timelineElapsed() ? index : found, -1);
+  }
+
+  function cloneRuntimeValue(value) {
+    return JSON.parse(JSON.stringify(value === undefined ? null : value));
+  }
+
+  function recordRuntimeCheckpoint(blockType = null) {
+    const sequence = blockType ? ++executionSequence : executionSequence;
+    const snapshot = {
+      sequence,
+      blockType,
+      replaySafe: blockType === null || replaySafeBlockTypes.has(blockType),
+      atMs: timelineElapsed(),
+      variables: cloneRuntimeValue(variables),
+      lists: cloneRuntimeValue(lists),
+      sprites: Array.from(sprites.entries()).map(([key, entry]) => [key, cloneRuntimeValue(entry.sprite)]),
+      platforms: Array.from(platforms.entries()).map(([key, entry]) => [key, cloneRuntimeValue(entry.platform)]),
+      scenes: cloneRuntimeValue(LEVEL.scenes),
+      activeSceneId,
+      controlledName,
+      costumeControlled: Array.from(costumeControlled),
+    };
+    runtimeCheckpoints.push(snapshot);
+    activeCheckpointIndex = runtimeCheckpoints.length - 1;
+    if (runtimeCheckpoints.length > 500) {
+      const removed = runtimeCheckpoints.length - 500;
+      runtimeCheckpoints.splice(1, removed);
+      activeCheckpointIndex = Math.max(0, activeCheckpointIndex - removed);
+    }
+  }
+
+  function jumpToCheckpoint(index) {
+    if (!timelinePaused || stopped) return false;
+    const checkpoint = runtimeCheckpoints[index];
+    if (!checkpoint) return false;
+    cancelTimelineTasks();
+    timelineOffsetMs = checkpoint.atMs;
+    timelineAnchor = performance.now();
+    const restored = restoreRuntimeCheckpoint(checkpoint);
+    activeCheckpointIndex = index;
+    updatePlaybackControls();
+    return restored;
+  }
+
+  function restoreRuntimeCheckpoint(target) {
+    let selected = target && typeof target === "object" ? target : runtimeCheckpoints[0];
+    if (!target || typeof target !== "object") {
+      for (const checkpoint of runtimeCheckpoints) {
+        if (checkpoint.atMs <= target && (!selected || checkpoint.atMs > selected.atMs)) selected = checkpoint;
+      }
+    }
+    if (!selected) return false;
+    activeCheckpointIndex = runtimeCheckpoints.indexOf(selected);
+
+    for (const key of Object.keys(variables)) delete variables[key];
+    Object.assign(variables, cloneRuntimeValue(selected.variables));
+    for (const key of Object.keys(lists)) delete lists[key];
+    Object.assign(lists, cloneRuntimeValue(selected.lists));
+
+    for (const entry of sprites.values()) entry.node.remove();
+    sprites.clear();
+    for (const key of Object.keys(LEVEL.sprites)) delete LEVEL.sprites[key];
+    for (const [key, sprite] of selected.sprites) {
+      const restored = cloneRuntimeValue(sprite);
+      LEVEL.sprites[key] = restored;
+      createSpriteNode(key, restored);
+    }
+    for (const entry of platforms.values()) entry.node.remove();
+    platforms.clear();
+    for (const [key, platform] of selected.platforms) {
+      const node = document.createElement("div");
+      node.className = "game-platform";
+      node.style.left = platform.x + "px";
+      node.style.top = platform.y + "px";
+      node.style.width = platform.width + "px";
+      node.style.height = platform.height + "px";
+      world.append(node);
+      platforms.set(key, { node, platform: cloneRuntimeValue(platform) });
+    }
+    for (const key of Object.keys(LEVEL.scenes)) delete LEVEL.scenes[key];
+    Object.assign(LEVEL.scenes, cloneRuntimeValue(selected.scenes));
+    activeSceneId = selected.activeSceneId;
+    controlledName = selected.controlledName;
+    controlledPhysics = controlledName && sprites.get(controlledName)?.sprite.physics || null;
+    costumeControlled.clear();
+    for (const name of selected.costumeControlled) costumeControlled.add(name);
+    keys.clear();
+    switchScene(activeSceneId);
+    return true;
+  }
+
+  function isGameKeyTarget(target) {
+    return target === viewport || target === document.body || target === document.documentElement;
+  }
+
+  window.addEventListener("keydown", (event) => {
+    if (!isGameKeyTarget(event.target)) return;
+    runEvent("event-key-down", event.key);
+    const key = event.key.toLowerCase();
+    if (["arrowleft", "arrowright", " ", "a", "d"].includes(key)) {
+      event.preventDefault();
+      keys.add(key);
+      viewport.focus({ preventScroll: true });
+    }
+  });
+
+  window.addEventListener("keyup", (event) => {
+    runEvent("event-key-up", event.key);
+    keys.delete(event.key.toLowerCase());
+  });
+
+  window.addEventListener("blur", () => keys.clear());
+  viewport.addEventListener("pointerdown", (event) => {
+    if (!event.target.closest(".game-touch-controls")) viewport.focus({ preventScroll: true });
+  });
+
+  for (const button of viewport.querySelectorAll("[data-game-key]")) {
+    const key = button.dataset.gameKey;
+    button.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      button.setPointerCapture?.(event.pointerId);
+      const wasPressed = keys.has(key);
+      keys.add(key);
+      if (!wasPressed) runEvent("event-key-down", key === " " ? " " : key);
+    });
+    const release = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      keys.delete(key);
+      runEvent("event-key-up", key === " " ? " " : key);
+    };
+    button.addEventListener("pointerup", release);
+    button.addEventListener("pointercancel", release);
+    button.addEventListener("lostpointercapture", (event) => {
+      if (keys.has(key)) release(event);
+    });
+  }
+
+  function updatePhysics(deltaSeconds) {
+    for (const [key, entry] of sprites) {
+      const sprite = entry.sprite;
+      const physics = sprite.physics;
+      if (!physics || (sprite.sceneId || "scene-1") !== activeSceneId) continue;
+
+      if (key === controlledName) {
+        const left = keys.has("arrowleft") || keys.has("a");
+        const right = keys.has("arrowright") || keys.has("d");
+        physics.vx = left === right ? 0 : (left ? -moveSpeed : moveSpeed);
+        if ((keys.has(" ") ) && physics.grounded) {
+          physics.vy = -jumpSpeed;
+          physics.grounded = false;
+        }
+      }
+
+      const radius = sprite.radius || 20;
+      const oldX = sprite.x;
+      const oldY = sprite.y;
+      const oldBottom = oldY + radius;
+      physics.vy += (physics.gravity || 0) * deltaSeconds;
+      sprite.x += (physics.vx || 0) * deltaSeconds;
+      sprite.y += physics.vy * deltaSeconds;
+      physics.grounded = false;
+
+      const minX = radius;
+      const maxX = LEVEL.worldSize.width - radius;
+      if (sprite.x < minX) { sprite.x = minX; if (physics.vx < 0) physics.vx = 0; }
+      if (sprite.x > maxX) { sprite.x = maxX; if (physics.vx > 0) physics.vx = 0; }
+
+      if (physics.vy >= 0) {
+        const newBottom = sprite.y + radius;
+        for (const { platform } of platforms.values()) {
+          if ((platform.sceneId || "scene-1") !== activeSceneId) continue;
+          const horizontalOverlap = sprite.x + radius > platform.x &&
+            sprite.x - radius < platform.x + platform.width;
+          const crossedTop = oldBottom <= platform.y && newBottom >= platform.y;
+          if (horizontalOverlap && crossedTop) {
+            sprite.y = platform.y - radius;
+            physics.vy = 0;
+            physics.grounded = true;
+          }
+        }
+      }
+
+      const floor = LEVEL.worldSize.height - radius;
+      if (sprite.y >= floor) {
+        sprite.y = floor;
+        if (physics.vy > 0) physics.vy = 0;
+        physics.grounded = true;
+      }
+      if (sprite.y < radius) {
+        sprite.y = radius;
+        if (physics.vy < 0) physics.vy = 0;
+      }
+      if (sprite.x !== oldX || sprite.y !== oldY) renderSprite(entry);
+    }
+  }
+
+  function resolveSpriteCollisions() {
+    const active = Array.from(sprites.values()).filter(({ sprite }) =>
+      sprite.physics && (sprite.sceneId || "scene-1") === activeSceneId
+    );
+    for (let i = 0; i < active.length; i += 1) {
+      for (let j = i + 1; j < active.length; j += 1) {
+        const first = active[i].sprite;
+        const second = active[j].sprite;
+        const dx = second.x - first.x;
+        const dy = second.y - first.y;
+        const distance = Math.hypot(dx, dy);
+        const minDistance = (first.radius || 20) + (second.radius || 20);
+        if (distance >= minDistance) continue;
+
+        const nx = distance > 0.0001 ? dx / distance : 1;
+        const ny = distance > 0.0001 ? dy / distance : 0;
+        const overlap = minDistance - distance;
+        first.x -= nx * overlap / 2;
+        first.y -= ny * overlap / 2;
+        second.x += nx * overlap / 2;
+        second.y += ny * overlap / 2;
+
+        const firstPhysics = first.physics;
+        const secondPhysics = second.physics;
+        const relativeVelocity = (secondPhysics.vx - firstPhysics.vx) * nx +
+          (secondPhysics.vy - firstPhysics.vy) * ny;
+        if (relativeVelocity < 0) {
+          const restitution = Math.min(firstPhysics.bounce || 0, secondPhysics.bounce || 0);
+          const impulse = -(1 + restitution) * relativeVelocity / 2;
+          firstPhysics.vx -= impulse * nx;
+          firstPhysics.vy -= impulse * ny;
+          secondPhysics.vx += impulse * nx;
+          secondPhysics.vy += impulse * ny;
+          if (ny < -0.5) secondPhysics.grounded = true;
+          if (ny > 0.5) firstPhysics.grounded = true;
+        }
+        renderSprite(active[i]);
+        renderSprite(active[j]);
+      }
+    }
+  }
+
+  function advanceCostumes(deltaMs) {
+    costumeClock += deltaMs;
+    if (costumeClock < costumeInterval) return;
+    const steps = Math.floor(costumeClock / costumeInterval);
+    costumeClock %= costumeInterval;
+    for (const entry of sprites.values()) {
+      const { sprite } = entry;
+      if ((sprite.sceneId || "scene-1") !== activeSceneId || costumeControlled.has(sprite.name) ||
+          !Array.isArray(sprite.costumes) || sprite.costumes.length < 2) continue;
+      sprite.costumeIndex = ((sprite.costumeIndex || 0) + steps) % sprite.costumes.length;
+      renderSprite(entry);
+    }
+  }
+
+  function frame(timestamp) {
+    const delta = previousFrame ? Math.min((timestamp - previousFrame) / 1000, 0.05) : 0;
+    previousFrame = timestamp;
+    if (delta > 0 && !timelinePaused) {
+      updatePhysics(delta);
+      resolveSpriteCollisions();
+      advanceCostumes(delta * 1000);
+      updateCamera();
+    }
+    animationFrame = window.requestAnimationFrame(frame);
+  }
+
+  if (playbackToggle) playbackToggle.addEventListener("click", () => timelinePaused ? resumeTimeline() : pauseTimeline());
+  if (previousCheckpointButton) previousCheckpointButton.addEventListener("click", () => {
+    const currentIndex = getCurrentCheckpointIndex();
+    if (currentIndex > 0) jumpToCheckpoint(currentIndex - 1);
+  });
+  if (nextCheckpointButton) nextCheckpointButton.addEventListener("click", () => {
+    const currentIndex = getCurrentCheckpointIndex();
+    if (currentIndex >= 0 && currentIndex < runtimeCheckpoints.length - 1) jumpToCheckpoint(currentIndex + 1);
+  });
+  if (timelineSeek) timelineSeek.addEventListener("input", () => {
+    const target = Number(timelineSeek.value);
+    if (!timelinePaused) pauseTimeline();
+    seekTimeline(target);
+  });
+  window.addEventListener("resize", updateCamera);
+  const playbackUiTimer = window.setInterval(updatePlaybackControls, 100);
+  switchScene(activeSceneId);
+  void (async () => {
+    await runEvent("event-scene-enter", activeSceneId);
+    if (activeSceneId === LEVEL.activeSceneId) await runSceneSpriteEvents(activeSceneId);
+  })();
+  recordRuntimeCheckpoint();
+  runScript(PROGRAM).catch((error) => console.error("Erreur dans le programme Motamii :", error));
+  viewport.focus({ preventScroll: true });
+  animationFrame = window.requestAnimationFrame(frame);
+  window.motamiiGame = {
+    switchScene,
+    getActiveScene: () => activeSceneId,
+    getLevel: () => LEVEL,
+    getVariables: () => ({ ...variables }),
+    getLists: () => ({ ...lists }),
+    getPlaybackState: () => ({ paused: timelinePaused, elapsedMs: timelineElapsed() }),
+    getCheckpoints: () => runtimeCheckpoints.map(({ atMs, sequence, blockType, replaySafe }, index) => ({ index, atMs, sequence, blockType, replaySafe })),
+    getReplayJournal: () => runtimeCheckpoints
+      .map((checkpoint, index) => checkpoint.blockType ? ({
+        index,
+        atMs: checkpoint.atMs,
+        sequence: checkpoint.sequence,
+        blockType: checkpoint.blockType,
+        replaySafe: checkpoint.replaySafe,
+        replayReason: checkpoint.replaySafe
+          ? "Bloc local déterministe dans le périmètre actuel."
+          : "Bloc non rejoué automatiquement : il peut produire un effet externe ou son comportement n'est pas encore vérifié.",
+      }) : null)
+      .filter(Boolean),
+    getReplaySafetySummary: () => {
+      const entries = runtimeCheckpoints.filter((checkpoint) => checkpoint.blockType);
+      const safeCount = entries.filter((checkpoint) => checkpoint.replaySafe).length;
+      const unsafeCount = entries.length - safeCount;
+      const latestUnsafe = [...entries].reverse().find((checkpoint) => !checkpoint.replaySafe) || null;
+      return {
+        total: entries.length,
+        safe: safeCount,
+        unsafe: unsafeCount,
+        canReplayAll: unsafeCount === 0,
+        latestUnsafe: latestUnsafe ? {
+          sequence: latestUnsafe.sequence,
+          blockType: latestUnsafe.blockType,
+          atMs: latestUnsafe.atMs,
+        } : null,
+      };
+    },
+    restoreCheckpoint: (index) => jumpToCheckpoint(Number(index)),
+    previousCheckpoint: () => {
+      const currentIndex = getCurrentCheckpointIndex();
+      return currentIndex > 0 ? jumpToCheckpoint(currentIndex - 1) : false;
+    },
+    nextCheckpoint: () => {
+      const currentIndex = getCurrentCheckpointIndex();
+      return currentIndex >= 0 && currentIndex < runtimeCheckpoints.length - 1
+        ? jumpToCheckpoint(currentIndex + 1) : false;
+    },
+    pause: pauseTimeline,
+    resume: resumeTimeline,
+    seek: seekTimeline,
+    run: () => runScript(PROGRAM),
+    stop: () => { stopped = true; window.clearInterval(playbackUiTimer); if (animationFrame) window.cancelAnimationFrame(animationFrame); for (const [timer, resolve] of timelineTimers) { window.clearTimeout(timer); resolve(); } timelineTimers.clear(); keys.clear(); for (const player of audioPlayers.values()) player.pause(); audioPlayers.clear(); for (const player of videoPlayers.values()) { player.pause(); player.remove(); } videoPlayers.clear(); mediaPlayingBeforePause.clear(); },
+  };
+})();`;
+
+  return { level: project, files: { "index.html": html, "styles.css": css, "main.js": js } };
+}
